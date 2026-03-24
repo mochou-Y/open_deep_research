@@ -88,7 +88,9 @@ async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Comman
     # Configure model with structured output and retry logic
     clarification_model = (
         configurable_model
-        .with_structured_output(ClarifyWithUser)
+        # Use function calling for broader OpenAI-compatible provider support
+        # (e.g., Zhipu/Qwen) to avoid JSON-schema streaming parse issues.
+        .with_structured_output(ClarifyWithUser, method="function_calling")
         .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
         .with_config(model_config)
     )
@@ -141,7 +143,9 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
     # Configure model for structured research question generation
     research_model = (
         configurable_model
-        .with_structured_output(ResearchQuestion)
+        # Prefer function-calling structured output for compatibility with
+        # non-OpenAI providers behind OpenAI-compatible APIs.
+        .with_structured_output(ResearchQuestion, method="function_calling")
         .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
         .with_config(research_model_config)
     )

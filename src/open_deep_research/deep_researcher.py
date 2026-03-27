@@ -169,6 +169,7 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
         update={
             "research_brief": response.research_brief,
             "supervisor_messages": {
+                # 覆盖形成新列表
                 "type": "override",
                 "value": [
                     SystemMessage(content=supervisor_system_prompt),
@@ -221,6 +222,7 @@ async def supervisor(state: SupervisorState, config: RunnableConfig) -> Command[
     return Command(
         goto="supervisor_tools",
         update={
+            # 追加
             "supervisor_messages": [response],
             "research_iterations": state.get("research_iterations", 0) + 1
         }
@@ -255,10 +257,11 @@ async def supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Co
         for tool_call in most_recent_message.tool_calls
     )
     
+    # 问题 no_tool_calls will exit, how to access and improve the success rate of tool calling?
     # Exit if any termination condition is met
     if exceeded_allowed_iterations or no_tool_calls or research_complete_tool_call:
         return Command(
-            goto=END,
+            goto=END, # 子图的end，即结束supervisor-supervisor_tools loop
             update={
                 "notes": get_notes_from_tool_calls(supervisor_messages),
                 "research_brief": state.get("research_brief", "")
@@ -556,6 +559,7 @@ async def compress_research(state: ResearcherState, config: RunnableConfig):
             
             # Extract raw notes from all tool and AI messages
             raw_notes_content = "\n".join([
+                # "type":"ai" 且调用工具时，工具名称和参数会在tool_calls里，content为空字符串，下一条tool信息的content包含了调用结果，不会重复
                 str(message.content) 
                 for message in filter_messages(researcher_messages, include_types=["tool", "ai"])
             ])
@@ -569,6 +573,7 @@ async def compress_research(state: ResearcherState, config: RunnableConfig):
         except Exception as e:
             synthesis_attempts += 1
             
+            # 超出上下文的处理，直接截断，从后到前找到最后一个AIMessage，返回这之前的messages
             # Handle token limit exceeded by removing older messages
             if is_token_limit_exceeded(e, configurable.research_model):
                 researcher_messages = remove_up_to_last_ai_message(researcher_messages)
@@ -677,6 +682,7 @@ async def final_report_generation(state: AgentState, config: RunnableConfig):
                             **cleared_state
                         }
                     # Use 4x token limit as character approximation for truncation
+                    # 一个token大约是4个字符，粗略换算
                     findings_token_limit = model_token_limit * 4
                 else:
                     # Subsequent retries: reduce by 10% each time

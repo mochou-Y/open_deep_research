@@ -74,6 +74,12 @@ class AgentState(MessagesState):
 class SupervisorState(TypedDict):
     """State for the supervisor that manages research tasks."""
     
+    '''
+    自定义override_reducer
+    在 new_value 是这种结构时才“替换”：
+    {"type": "override", "value": ...}
+    否则走 operator.add(current_value, new_value)（也就是列表拼接/追加）
+    '''
     supervisor_messages: Annotated[list[MessageLikeRepresentation], override_reducer]
     research_brief: str
     notes: Annotated[list[str], override_reducer] = []

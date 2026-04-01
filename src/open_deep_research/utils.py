@@ -34,6 +34,74 @@ from open_deep_research.prompts import summarize_webpage_prompt
 from open_deep_research.state import ResearchComplete, Summary
 
 ##########################
+# Rate Limiting & Retry Utils
+##########################
+class RateLimiter:
+    """Simple rate limiter to control API request frequency."""
+    
+    def __init__(self, max_requests: int = 10, time_window: int = 60):
+        self.max_requests = max_requests
+        self.time_window = time_window
+        self.requests = []
+    
+    async def acquire(self):
+        """Wait until a request slot is available."""
+        now = datetime.now(timezone.utc)
+        
+        # Remove old requests outside the time window
+        self.requests = [
+            req_time for req_time in self.requests 
+            if (now - req_time).total_seconds() < self.time_window
+        ]
+        
+        # If we've hit the limit, wait
+        if len(self.requests) >= self.max_requests:
+            sleep_time = self.time_window - (now - self.requests[0]).total_seconds()
+            if sleep_time > 0:
+                logging.warning(f"Rate limit reached, waiting {sleep_time:.1f} seconds")
+                await asyncio.sleep(sleep_time)
+        
+        # Record this request
+        self.requests.append(now)
+
+# Global rate limiter for summarization requests
+summarization_rate_limiter = RateLimiter(max_requests=5, time_window=60)
+
+async def is_rate_limit_error(error: Exception) -> bool:
+    """Check if an error is a rate limit error."""
+    error_str = str(error)
+    rate_limit_indicators = [
+        "429",
+        "速率限制",
+        "rate limit",
+        "too many requests",
+        "quota exceeded"
+    ]
+    return any(indicator in error_str.lower() for indicator in rate_limit_indicators)
+
+async def simple_summarize(content: str, max_length: int = 2000) -> str:
+    """Fallback simple summarization without LLM."""
+    sentences = content.replace('\n', ' ').split('. ')
+    
+    # Take first few sentences as summary
+    summary_sentences = []
+    current_length = 0
+    
+    for sentence in sentences:
+        if current_length + len(sentence) > max_length:
+            break
+        if sentence.strip():
+            summary_sentences.append(sentence.strip())
+            current_length += len(sentence)
+    
+    summary = '. '.join(summary_sentences) + '.'
+    
+    return f"""{{
+   "summary": "{summary}",
+   "key_excerpts": "Summary generated due to rate limiting. Full content available in source."
+}}"""
+
+##########################
 # Tavily Search Tool Utils
 ##########################
 TAVILY_SEARCH_DESCRIPTION = (
@@ -177,45 +245,96 @@ async def tavily_search_async(
     search_results = await asyncio.gather(*search_tasks)
     return search_results
 
-async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
-    """Summarize webpage content using AI model with timeout protection.
+async def summarize_webpage(
+    model: BaseChatModel, 
+    webpage_content: str,
+    max_retries: int = 2,
+    use_fallback: bool = True
+) -> str:
+    """Summarize webpage content using AI model with comprehensive error handling.
     
     Args:
         model: The chat model configured for summarization
         webpage_content: Raw webpage content to be summarized
+        max_retries: Maximum number of retries for rate limit errors
+        use_fallback: Whether to use simple summarization as fallback
         
     Returns:
-        Formatted summary with key excerpts, or original content if summarization fails
+        Formatted summary with key excerpts, or fallback summary
     """
-    try:
-        # Create prompt with current date context
-        prompt_content = summarize_webpage_prompt.format(
-            webpage_content=webpage_content, 
-            date=get_today_str()
-        )
-        
-        # Execute summarization with timeout to prevent hanging
-        summary = await asyncio.wait_for(
-            model.ainvoke([HumanMessage(content=prompt_content)]),
-            timeout=60.0  # 60 second timeout for summarization
-        )
-        
-        # Format the summary with structured sections
-        formatted_summary = (
-            f"<summary>\n{summary.summary}\n</summary>\n\n"
-            f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
-        )
-        
-        return formatted_summary
-        
-    except asyncio.TimeoutError:
-        # Timeout during summarization - return original content
-        logging.warning("Summarization timed out after 60 seconds, returning original content")
-        return webpage_content
-    except Exception as e:
-        # Other errors during summarization - log and return original content
-        logging.warning(f"Summarization failed with error: {str(e)}, returning original content")
-        return webpage_content
+    retry_count = 0
+    last_error = None
+    
+    while retry_count <= max_retries:
+        try:
+            # Apply rate limiting
+            await summarization_rate_limiter.acquire()
+            
+            # Create prompt with current date context
+            prompt_content = summarize_webpage_prompt.format(
+                webpage_content=webpage_content, 
+                date=get_today_str()
+            )
+            
+            # Execute summarization with timeout to prevent hanging
+            summary = await asyncio.wait_for(
+                model.ainvoke([HumanMessage(content=prompt_content)]),
+                timeout=60.0  # 60 second timeout for summarization
+            )
+            
+            # Format the summary with structured sections
+            formatted_summary = (
+                f"<summary>\n{summary.summary}\n</summary>\n\n"
+                f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
+            )
+            
+            return formatted_summary
+            
+        except asyncio.TimeoutError:
+            logging.warning(f"Summarization timed out after 60 seconds (attempt {retry_count + 1})")
+            last_error = "Timeout"
+            
+        except Exception as e:
+            last_error = str(e)
+            
+            # Check if this is a rate limit error
+            if await is_rate_limit_error(e):
+                logging.warning(
+                    f"Rate limit hit during summarization (attempt {retry_count + 1}/{max_retries + 1}): {e}"
+                )
+                
+                # If we have retries left, wait and try again
+                if retry_count < max_retries:
+                    # Exponential backoff: 2^retry_count seconds
+                    backoff_time = 2 ** retry_count
+                    logging.info(f"Waiting {backoff_time} seconds before retry...")
+                    await asyncio.sleep(backoff_time)
+                    retry_count += 1
+                    continue
+                else:
+                    logging.error(f"Max retries ({max_retries}) reached for rate limit")
+            else:
+                # Non-rate-limit error, don't retry
+                logging.error(f"Summarization failed with non-retryable error: {e}")
+                break
+    
+    # All retries failed or non-retryable error occurred
+    if use_fallback:
+        logging.warning("Using fallback simple summarization")
+        try:
+            fallback_summary = await simple_summarize(webpage_content)
+            return fallback_summary
+        except Exception as fallback_error:
+            logging.error(f"Fallback summarization also failed: {fallback_error}")
+    
+    # Final fallback: return truncated original content
+    max_content_length = 3000
+    truncated_content = webpage_content[:max_content_length]
+    if len(webpage_content) > max_content_length:
+        truncated_content += "\n\n[Content truncated due to summarization errors. Please check the original source for full content.]"
+    
+    logging.warning(f"Returning truncated original content ({len(truncated_content)} chars)")
+    return truncated_content
 
 ##########################
 # Reflection Tool Utils

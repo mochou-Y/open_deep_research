@@ -65,7 +65,11 @@ class RateLimiter:
         self.requests.append(now)
 
 # Global rate limiter for summarization requests
-summarization_rate_limiter = RateLimiter(max_requests=5, time_window=60)
+# glm对限流要求严格
+# summarization_rate_limiter = RateLimiter(max_requests=5, time_window=60)
+# qwen限流宽松
+# todo 根据不同的模型配置不同的限流参数
+summarization_rate_limiter = RateLimiter(max_requests=100, time_window=60)
 
 async def is_rate_limit_error(error: Exception) -> bool:
     """Check if an error is a rate limit error."""
@@ -158,9 +162,11 @@ async def tavily_search(
         tags=["langsmith:nostream"]
     ).with_structured_output(
         Summary,
+        # qwen3.5-flash模型在thinking模式下不支持tool_choice参数，method="function_calling"先注释掉
+
         # Use function-calling for better compatibility with OpenAI-compatible
         # providers that may not fully support JSON-schema streaming semantics.
-        method="function_calling",
+        # method="function_calling",
     ).with_retry(
         stop_after_attempt=configurable.max_structured_output_retries
     )
